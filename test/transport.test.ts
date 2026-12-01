@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { decodeEarlyDataHeader, parseV1Request, SocketReader, toBytesSync } from "../src/index";
+import {
+  computeBackpressureLimits,
+  decodeEarlyDataHeader,
+  DownlinkGrainSender,
+  parseV1Request,
+  resolveRuntimeSettings,
+  SocketReader,
+  toBytesSync,
+  UplinkCoalescingQueue,
+} from "../src/index";
 
 const UUID = "00000000-0000-4000-8000-000000000001";
 
@@ -21,6 +30,33 @@ function streamFromChunks(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
     start(controller) {
       for (const chunk of chunks) controller.enqueue(chunk);
       controller.close();
+    },
+  });
+}
+
+function byteStreamFromChunks(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+  let index = 0;
+  return new ReadableStream({
+    type: "bytes",
+    pull(controller) {
+      if (index >= chunks.length) {
+        controller.close();
+        controller.byobRequest?.respond(0);
+        return;
+      }
+      const next = chunks[index++];
+      const byob = controller.byobRequest;
+      if (byob?.view) {
+        const target = new Uint8Array(byob.view.buffer, byob.view.byteOffset, byob.view.byteLength);
+        const take = Math.min(target.byteLength, next.byteLength);
+        target.set(next.subarray(0, take));
+        if (take < next.byteLength) {
+          chunks.splice(index, 0, next.subarray(take));
+        }
+        byob.respond(take);
+      } else {
+        controller.enqueue(next);
+      }
     },
   });
 }
@@ -106,14 +142,14 @@ describe("SocketReader streaming and backpressure", () => {
     expect(sent).toEqual([[0, 0, 1, 2, 3], [4, 5]]);
   });
 
-  it("pauses under high backpressure and resumes once the WebSocket drains", async () => {
+  it("pauses under high backpressure with 1ms-starting polling and resumes once drained", async () => {
     const reader = new SocketReader(streamFromChunks([
       new Uint8Array([1, 2]),
       new Uint8Array([3, 4]),
     ]));
     const sent: number[][] = [];
+    const sleepSteps: number[] = [];
     let closedCode: number | undefined;
-    let sleepCalls = 0;
     const fakeWs = {
       readyState: 1,
       bufferedAmount: 2048,
@@ -132,13 +168,13 @@ describe("SocketReader streaming and backpressure", () => {
       highWaterBytes: 1024,
       maxBufferedBytes: 4096,
       maxWaitMs: 200,
-      sleep: async () => {
-        sleepCalls += 1;
-        if (sleepCalls >= 2) fakeWs.bufferedAmount = 0;
+      sleep: async (ms) => {
+        sleepSteps.push(ms);
+        if (sleepSteps.length >= 4) fakeWs.bufferedAmount = 0;
       },
     });
 
-    expect(sleepCalls).toBe(2);
+    expect(sleepSteps).toEqual([1, 2, 4, 8]);
     expect(closedCode).toBeUndefined();
     expect(sent).toEqual([[1, 2], [3, 4]]);
   });
@@ -171,4 +207,168 @@ describe("SocketReader streaming and backpressure", () => {
     expect(closedCode).toBe(1013);
     expect(sent).toEqual([]);
   });
+
+  it("reads byte streams via BYOB after SOCKS5 readExactly and preserves all bytes across >64KB payloads", async () => {
+    const header = new Uint8Array([5, 0]);
+    const bigPayload = new Uint8Array(80 * 1024);
+    for (let i = 0; i < bigPayload.length; i++) bigPayload[i] = i & 0xff;
+    const tail = new Uint8Array([9, 8, 7]);
+    const reader = new SocketReader(byteStreamFromChunks([header, bigPayload, tail]));
+
+    expect(Array.from(await reader.readExactly(2))).toEqual([5, 0]);
+
+    const sentCopies: Uint8Array[] = [];
+    const fakeWs = {
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (data: string | ArrayBuffer | ArrayBufferView) => {
+        if (ArrayBuffer.isView(data)) {
+          sentCopies.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice());
+        }
+      },
+      close: () => { fakeWs.readyState = 3; },
+    };
+
+    await reader.pumpTo(fakeWs, () => false, () => {}, undefined, {
+      grainBytes: 32 * 1024,
+      adaptiveThresholdBytes: 1024,
+      flushDelayMs: 5,
+    });
+
+    const total = sentCopies.reduce((acc, part) => acc + part.byteLength, 0);
+    expect(total).toBe(bigPayload.length + tail.length);
+    const reconstructed = new Uint8Array(total);
+    let offset = 0;
+    for (const part of sentCopies) {
+      reconstructed.set(part, offset);
+      offset += part.byteLength;
+    }
+    expect(Array.from(reconstructed.subarray(0, bigPayload.length))).toEqual(Array.from(bigPayload));
+    expect(Array.from(reconstructed.subarray(bigPayload.length))).toEqual([9, 8, 7]);
+  });
 });
+
+describe("DownlinkGrainSender adaptive coalescing", () => {
+  it("bypasses coalescing under adaptiveThresholdBytes, then coalesces small chunks and flushes tail", () => {
+    const frames: number[][] = [];
+    const ws = {
+      readyState: 1,
+      send: (data: string | ArrayBuffer | ArrayBufferView) => {
+        if (ArrayBuffer.isView(data)) {
+          frames.push(Array.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)));
+        }
+      },
+    };
+    const sender = new DownlinkGrainSender(ws, () => false, undefined, 8, 4, 50);
+
+    sender.push(new Uint8Array([1, 2])); // total=2 <= 4 -> immediate
+    sender.push(new Uint8Array([3, 4])); // total=4 <= 4 -> immediate
+    sender.push(new Uint8Array([5, 6])); // total=6 > 4 -> buffered
+    sender.push(new Uint8Array([7, 8])); // buffered (4 bytes)
+    expect(frames).toEqual([[1, 2], [3, 4]]);
+
+    sender.push(new Uint8Array([9, 10, 11, 12, 13, 14, 15, 16])); // >=8 -> flushes [5,6,7,8] then emits large chunk
+    sender.push(new Uint8Array([17])); // buffered tail
+    sender.flush();
+    sender.dispose();
+
+    expect(frames).toEqual([
+      [1, 2],
+      [3, 4],
+      [5, 6, 7, 8],
+      [9, 10, 11, 12, 13, 14, 15, 16],
+      [17],
+    ]);
+  });
+});
+
+describe("UplinkCoalescingQueue", () => {
+  it("coalesces backlogged small chunks while an upstream write is in flight", async () => {
+    const writes: number[][] = [];
+    let releaseFirst!: () => void;
+    let writeCount = 0;
+    const fakeWriter = {
+      write: (chunk: Uint8Array) => {
+        writes.push(Array.from(chunk));
+        writeCount += 1;
+        if (writeCount === 1) {
+          return new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return Promise.resolve();
+      },
+    } as unknown as WritableStreamDefaultWriter<Uint8Array>;
+
+    const errors: Array<{ code: number; reason: string }> = [];
+    const queue = new UplinkCoalescingQueue(
+      1024,
+      () => fakeWriter,
+      (code, reason) => errors.push({ code, reason }),
+      16,
+    );
+
+    queue.enqueue(new Uint8Array([1, 2]));
+    queue.enqueue(new Uint8Array([3, 4]));
+    queue.enqueue(new Uint8Array([5, 6, 7]));
+    expect(writes).toEqual([[1, 2]]);
+
+    releaseFirst();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(errors).toEqual([]);
+    expect(writes).toEqual([[1, 2], [3, 4, 5, 6, 7]]);
+  });
+
+  it("rejects with 1013 when queued + in-flight bytes exceed maxQueuedBytes", () => {
+    const fakeWriter = {
+      write: () => new Promise<void>(() => {}),
+    } as unknown as WritableStreamDefaultWriter<Uint8Array>;
+    const errors: Array<{ code: number; reason: string }> = [];
+    const queue = new UplinkCoalescingQueue(
+      5,
+      () => fakeWriter,
+      (code, reason) => errors.push({ code, reason }),
+    );
+
+    queue.enqueue(new Uint8Array([1, 2, 3]));
+    queue.enqueue(new Uint8Array([4, 5, 6]));
+    expect(errors).toEqual([{ code: 1013, reason: "upstream cannot keep up" }]);
+  });
+});
+
+describe("dynamic backpressure limits and runtime settings", () => {
+  it("scales per-connection high-water limits cleanly within isolate memory budget", () => {
+    expect(computeBackpressureLimits(1)).toEqual({
+      highWaterBytes: 4 * 1024 * 1024,
+      maxBufferedBytes: 8 * 1024 * 1024,
+    });
+    expect(computeBackpressureLimits(40)).toEqual({
+      highWaterBytes: 1024 * 1024,
+      maxBufferedBytes: 2 * 1024 * 1024,
+    });
+    expect(computeBackpressureLimits(120)).toEqual({
+      highWaterBytes: 512 * 1024,
+      maxBufferedBytes: 1024 * 1024,
+    });
+  });
+
+  it("resolves defaults, bounds, and zero grain override safely", () => {
+    expect(resolveRuntimeSettings({})).toEqual({
+      maxConnections: 120,
+      maxLifetimeMs: 1_800_000,
+      downlinkGrainBytes: 32 * 1024,
+    });
+    expect(resolveRuntimeSettings({ MAX_CONN: "500", MAX_LIFE_MS: "100", DOWN_GRAIN_KB: "0" })).toEqual({
+      maxConnections: 200,
+      maxLifetimeMs: 60_000,
+      downlinkGrainBytes: 0,
+    });
+    expect(resolveRuntimeSettings({ MAX_CONN: "-5", MAX_LIFE_MS: "abc", DOWN_GRAIN_KB: "128" })).toEqual({
+      maxConnections: 120,
+      maxLifetimeMs: 1_800_000,
+      downlinkGrainBytes: 64 * 1024,
+    });
+  });
+});
+

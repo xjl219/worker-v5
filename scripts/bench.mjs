@@ -16,6 +16,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { Duplex } from "node:stream";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 
@@ -23,8 +24,14 @@ const DEFAULT_HOST = "v5.xjl.dpdns.org";
 const DEFAULT_PORT = 443;
 const DEFAULT_TARGET = "www.gstatic.com:80";
 const DEFAULT_TARGET_PATH = "/generate_204";
+const DEFAULT_DOWNLOAD_TARGET = "hil-speed.hetzner.com:443";
+const DEFAULT_DOWNLOAD_PATH = "/100MB.bin";
 const DEFAULT_RUNS = 3;
 const DEFAULT_TIMEOUT_MS = 5000;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 20000;
+export const MAX_SAFE_DOWNLOAD_KB = 4096;
+export const MAX_SAFE_DOWNLOAD_RUNS = 3;
+export const MAX_SAFE_PROBE_CONCURRENCY = 6;
 
 export function parseUuidBytes(uuid) {
   const hex = String(uuid || "").trim().replaceAll("-", "").toLowerCase();
@@ -415,6 +422,335 @@ function loadUuidFromLocalFile() {
   return "";
 }
 
+export function clampBenchSafetyOptions({
+  downloadKb = 0,
+  downloadRuns = 1,
+  probeConcurrency = 0,
+}) {
+  const rawKb = Number.isFinite(downloadKb) ? Math.max(0, Math.trunc(downloadKb)) : 0;
+  const clampedDownload = rawKb > MAX_SAFE_DOWNLOAD_KB;
+  const safeDownloadKb = Math.min(MAX_SAFE_DOWNLOAD_KB, rawKb);
+
+  const rawRuns = Number.isFinite(downloadRuns) ? Math.max(1, Math.trunc(downloadRuns)) : 1;
+  const clampedRuns = rawRuns > MAX_SAFE_DOWNLOAD_RUNS;
+  const safeDownloadRuns = Math.min(MAX_SAFE_DOWNLOAD_RUNS, rawRuns);
+
+  const rawConc = Number.isFinite(probeConcurrency) ? Math.max(0, Math.trunc(probeConcurrency)) : 0;
+  const clampedConcurrency = rawConc > MAX_SAFE_PROBE_CONCURRENCY;
+  const safeProbeConcurrency = Math.min(MAX_SAFE_PROBE_CONCURRENCY, rawConc);
+
+  return {
+    downloadKb: safeDownloadKb,
+    downloadRuns: safeDownloadRuns,
+    probeConcurrency: safeProbeConcurrency,
+    clampedDownload,
+    clampedRuns,
+    clampedConcurrency,
+  };
+}
+
+function percentile(sorted, p) {
+  if (!sorted.length) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
+  return sorted[idx];
+}
+
+export function computeThroughputStats({
+  bytes,
+  ttfbMs,
+  totalMs,
+  frameCount,
+  chunkGapsMs,
+}) {
+  const transferMs = Math.max(1, totalMs - ttfbMs);
+  const seconds = transferMs / 1000;
+  const mbPerSec = bytes / (1024 * 1024) / seconds;
+  const mbps = (bytes * 8) / (1_000_000 * seconds);
+  const sortedGaps = [...chunkGapsMs].sort((a, b) => a - b);
+  return {
+    bytes,
+    ttfbMs,
+    totalMs,
+    transferMs,
+    mbPerSec,
+    mbps,
+    frameCount,
+    avgFrameKb: frameCount > 0 ? bytes / frameCount / 1024 : 0,
+    p95GapMs: percentile(sortedGaps, 0.95),
+    maxGapMs: sortedGaps.length ? sortedGaps[sortedGaps.length - 1] : 0,
+  };
+}
+
+export async function benchDownloadOnce({
+  host,
+  connectIp,
+  port = DEFAULT_PORT,
+  uuid,
+  targetHost,
+  targetPort,
+  targetPath = DEFAULT_DOWNLOAD_PATH,
+  downloadKb,
+  timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
+}) {
+  const expectedBytes = downloadKb * 1024;
+  const vlessHeader = buildV1Request(uuid, targetHost, targetPort, Buffer.alloc(0));
+  const { socket } = await connectTlsTimed({
+    connectHost: connectIp || host,
+    port,
+    servername: host,
+    timeoutMs,
+  });
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let upgraded = false;
+    let headerBuf = Buffer.alloc(0);
+    let wsBuf = Buffer.alloc(0);
+    let vlessResponseChecked = false;
+    let vlessHeaderTail = Buffer.alloc(0);
+
+    let appHeaderBuf = Buffer.alloc(0);
+    let appHeadersParsed = false;
+    let targetBytes = expectedBytes;
+    let bodyBytes = 0;
+    let requestSentAt = null;
+    let ttfbMs = null;
+    let frameCount = 0;
+    let lastFrameAt = null;
+    const chunkGapsMs = [];
+
+    let appSocket = null;
+    const tunnelStream = new Duplex({
+      read() {},
+      write(chunk, _encoding, callback) {
+        if (settled || socket.destroyed) {
+          callback();
+          return;
+        }
+        socket.write(encodeWsClientFrame(chunk, 0x02), callback);
+      },
+    });
+
+    const finish = (err, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (appSocket && appSocket !== tunnelStream) {
+        try { appSocket.destroy(); } catch { /* ignore */ }
+      }
+      try { tunnelStream.destroy(); } catch { /* ignore */ }
+      try { socket.destroy(); } catch { /* ignore */ }
+      if (err) reject(err);
+      else resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      finish(new Error(`Download benchmark timed out after ${timeoutMs}ms (received ${bodyBytes}/${targetBytes} bytes)`));
+    }, timeoutMs);
+
+    const onAppData = (chunk) => {
+      let bodyPart = chunk;
+      if (!appHeadersParsed) {
+        appHeaderBuf = Buffer.concat([appHeaderBuf, chunk]);
+        const sep = appHeaderBuf.indexOf("\r\n\r\n");
+        if (sep < 0) return;
+
+        const headerText = appHeaderBuf.subarray(0, sep).toString("utf8");
+        const lines = headerText.split("\r\n");
+        const statusLine = lines[0] || "";
+        const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(statusLine);
+        const statusCode = match ? Number(match[1]) : 0;
+        if (statusCode !== 200 && statusCode !== 206) {
+          finish(new Error(`Unexpected target download HTTP status: ${statusLine}`));
+          return;
+        }
+
+        for (let i = 1; i < lines.length; i++) {
+          const m = /^content-length:\s*(\d+)/i.exec(lines[i]);
+          if (m) {
+            const len = Number(m[1]);
+            if (Number.isFinite(len) && len > 0) {
+              targetBytes = Math.min(expectedBytes, len);
+            }
+          }
+        }
+        appHeadersParsed = true;
+        bodyPart = appHeaderBuf.subarray(sep + 4);
+        appHeaderBuf = Buffer.alloc(0);
+      }
+
+      if (bodyPart.length > 0) {
+        const now = performance.now();
+        if (ttfbMs === null) {
+          ttfbMs = requestSentAt !== null ? now - requestSentAt : 0;
+        }
+        const remaining = targetBytes - bodyBytes;
+        const take = Math.min(remaining, bodyPart.length);
+        bodyBytes += take;
+
+        if (bodyBytes >= targetBytes) {
+          const totalMs = requestSentAt !== null ? now - requestSentAt : 0;
+          finish(null, computeThroughputStats({
+            bytes: bodyBytes,
+            ttfbMs,
+            totalMs,
+            frameCount,
+            chunkGapsMs,
+          }));
+        }
+      }
+    };
+
+    const startAppRequest = () => {
+      const sendReq = () => {
+        requestSentAt = performance.now();
+        lastFrameAt = requestSentAt;
+        appSocket.write(
+          `GET ${targetPath} HTTP/1.1\r\n` +
+          `Host: ${targetHost}\r\n` +
+          `User-Agent: worker-v5-bench/1.0\r\n` +
+          `Range: bytes=0-${expectedBytes - 1}\r\n` +
+          `Accept-Encoding: identity\r\n` +
+          `Connection: close\r\n\r\n`,
+        );
+      };
+
+      if (targetPort === 443) {
+        appSocket = tls.connect({
+          socket: tunnelStream,
+          servername: targetHost,
+          ALPNProtocols: ["http/1.1"],
+        });
+        appSocket.once("secureConnect", sendReq);
+      } else {
+        appSocket = tunnelStream;
+        sendReq();
+      }
+      appSocket.on("data", onAppData);
+      appSocket.once("error", (err) => finish(err));
+      appSocket.once("end", () => {
+        if (!settled && bodyBytes > 0) {
+          const now = performance.now();
+          finish(null, computeThroughputStats({
+            bytes: bodyBytes,
+            ttfbMs: ttfbMs ?? 0,
+            totalMs: requestSentAt !== null ? now - requestSentAt : 0,
+            frameCount,
+            chunkGapsMs,
+          }));
+        }
+      });
+    };
+
+    const handleWsBytes = (incoming) => {
+      wsBuf = Buffer.concat([wsBuf, incoming]);
+      const { frames, remaining } = parseWsServerFrames(wsBuf);
+      wsBuf = remaining;
+
+      for (const frame of frames) {
+        if (frame.opcode === 0x08) {
+          const code = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 1005;
+          const reason = frame.payload.length > 2 ? frame.payload.subarray(2).toString("utf8") : "";
+          if (!settled && bodyBytes > 0 && bodyBytes >= targetBytes) {
+            const now = performance.now();
+            finish(null, computeThroughputStats({
+              bytes: bodyBytes,
+              ttfbMs: ttfbMs ?? 0,
+              totalMs: requestSentAt !== null ? now - requestSentAt : 0,
+              frameCount,
+              chunkGapsMs,
+            }));
+            return;
+          }
+          finish(new Error(`WebSocket closed during download (${bodyBytes}/${targetBytes}B, code=${code}${reason ? `, reason=${reason}` : ""})`));
+          return;
+        }
+        if (frame.opcode === 0x09) {
+          socket.write(encodeWsClientFrame(frame.payload, 0x0a));
+          continue;
+        }
+        if (frame.opcode !== 0x02 && frame.opcode !== 0x00) continue;
+
+        let chunk = frame.payload;
+        if (!vlessResponseChecked) {
+          if (chunk.length < 2) {
+            vlessHeaderTail = Buffer.concat([vlessHeaderTail, chunk]);
+            if (vlessHeaderTail.length < 2) continue;
+            chunk = vlessHeaderTail;
+            vlessHeaderTail = Buffer.alloc(0);
+          }
+          if (chunk[0] !== 0x00) {
+            finish(new Error(`Unexpected VLESS response version byte: 0x${chunk[0].toString(16)}`));
+            return;
+          }
+          const addonLen = chunk[1];
+          if (chunk.length < 2 + addonLen) {
+            finish(new Error("Incomplete VLESS response addon"));
+            return;
+          }
+          vlessResponseChecked = true;
+          chunk = chunk.subarray(2 + addonLen);
+        }
+
+        if (chunk.length) {
+          if (appHeadersParsed) {
+            const now = performance.now();
+            frameCount += 1;
+            if (lastFrameAt !== null) chunkGapsMs.push(now - lastFrameAt);
+            lastFrameAt = now;
+          }
+          tunnelStream.push(chunk);
+        }
+      }
+    };
+
+    socket.on("data", (chunk) => {
+      if (!upgraded) {
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        const sep = headerBuf.indexOf("\r\n\r\n");
+        if (sep < 0) return;
+
+        const headerText = headerBuf.subarray(0, sep).toString("utf8");
+        const statusLine = headerText.split("\r\n")[0] || "";
+        if (!/^HTTP\/1\.1\s+101\b/.test(statusLine)) {
+          finish(new Error(`WebSocket upgrade failed: ${statusLine}`));
+          return;
+        }
+
+        upgraded = true;
+        socket.write(encodeWsClientFrame(vlessHeader, 0x02));
+        startAppRequest();
+
+        const leftover = headerBuf.subarray(sep + 4);
+        headerBuf = Buffer.alloc(0);
+        if (leftover.length) handleWsBytes(leftover);
+        return;
+      }
+
+      handleWsBytes(chunk);
+    });
+
+    socket.once("close", () => {
+      if (!settled) {
+        finish(new Error(`Connection closed before download finished (${bodyBytes}/${targetBytes}B)`));
+      }
+    });
+    socket.once("error", (err) => finish(err));
+
+    const wsKey = crypto.randomBytes(16).toString("base64");
+    const lines = [
+      `GET /ws HTTP/1.1`,
+      `Host: ${host}`,
+      `Upgrade: websocket`,
+      `Connection: Upgrade`,
+      `Sec-WebSocket-Key: ${wsKey}`,
+      `Sec-WebSocket-Version: 13`,
+      `User-Agent: worker-v5-bench/1.0`,
+    ];
+    socket.write(lines.join("\r\n") + "\r\n\r\n");
+  });
+}
+
 function parseArgs(argv) {
   const opts = {
     host: DEFAULT_HOST,
@@ -425,6 +761,12 @@ function parseArgs(argv) {
     runs: DEFAULT_RUNS,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     traceOnly: false,
+    downloadKb: 0,
+    downloadRuns: 1,
+    downloadTarget: DEFAULT_DOWNLOAD_TARGET,
+    downloadPath: DEFAULT_DOWNLOAD_PATH,
+    downloadTimeoutMs: DEFAULT_DOWNLOAD_TIMEOUT_MS,
+    probeConcurrency: 0,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -438,20 +780,36 @@ function parseArgs(argv) {
     else if (arg === "--runs") opts.runs = Number(argv[++i]);
     else if (arg === "--timeout") opts.timeoutMs = Number(argv[++i]);
     else if (arg === "--trace-only") opts.traceOnly = true;
+    else if (arg === "--download-kb") opts.downloadKb = Number(argv[++i]);
+    else if (arg === "--download-mb") opts.downloadKb = Number(argv[++i]) * 1024;
+    else if (arg === "--download-runs") opts.downloadRuns = Number(argv[++i]);
+    else if (arg === "--download-target") opts.downloadTarget = argv[++i];
+    else if (arg === "--download-path") opts.downloadPath = argv[++i];
+    else if (arg === "--download-timeout") opts.downloadTimeoutMs = Number(argv[++i]);
+    else if (arg === "--probe-concurrency") opts.probeConcurrency = Number(argv[++i]);
     else if (arg === "-h" || arg === "--help") {
       console.log(`Usage: node scripts/bench.mjs [options]
-  --host <domain>       Worker hostname (default: ${DEFAULT_HOST})
-  --port <port>         Worker TLS port (default: ${DEFAULT_PORT})
-  --ip <ip>             Single Cloudflare edge IP to test
-  --ips <ip1,ip2,...>   Comma-separated Cloudflare edge IPs to test
-  --target <host:port>  Target HTTP endpoint through VLESS (default: ${DEFAULT_TARGET})
-  --target-path <path>  Target HTTP path (default: ${DEFAULT_TARGET_PATH})
-  --runs <n>            Iterations per mode (default: ${DEFAULT_RUNS})
-  --timeout <ms>        Timeout per attempt in ms (default: ${DEFAULT_TIMEOUT_MS})
-  --trace-only          Skip VLESS test even if UUID is set
+  --host <domain>            Worker hostname (default: ${DEFAULT_HOST})
+  --port <port>              Worker TLS port (default: ${DEFAULT_PORT})
+  --ip <ip>                  Single Cloudflare edge IP to test
+  --ips <ip1,ip2,...>        Comma-separated Cloudflare edge IPs to test
+  --target <host:port>       Target HTTP endpoint through VLESS (default: ${DEFAULT_TARGET})
+  --target-path <path>       Target HTTP path (default: ${DEFAULT_TARGET_PATH})
+  --runs <n>                 Iterations per latency mode (default: ${DEFAULT_RUNS})
+  --timeout <ms>             Timeout per latency attempt in ms (default: ${DEFAULT_TIMEOUT_MS})
+  --trace-only               Skip VLESS test even if UUID is set
+
+Workers Free safe throughput & concurrency probes (single-stream / bounded):
+  --download-kb <kb>         Single-stream ranged download size in KB (max ${MAX_SAFE_DOWNLOAD_KB} KB)
+  --download-mb <mb>         Convenience alias for --download-kb (clamped to ${MAX_SAFE_DOWNLOAD_KB} KB)
+  --download-runs <n>        Download iterations per edge IP (default: 1, max ${MAX_SAFE_DOWNLOAD_RUNS})
+  --download-target <h:p>    Non-CF US-West target (default: ${DEFAULT_DOWNLOAD_TARGET})
+  --download-path <path>     Download path (default: ${DEFAULT_DOWNLOAD_PATH})
+  --download-timeout <ms>    Download timeout in ms (default: ${DEFAULT_DOWNLOAD_TIMEOUT_MS})
+  --probe-concurrency <n>    Parallel 0-byte /generate_204 checks (max ${MAX_SAFE_PROBE_CONCURRENCY})
 
 Environment:
-  UUID                  VLESS proxy UUID (or auto-loaded from .wrangler/proxy-uuid.txt)`);
+  UUID                       VLESS proxy UUID (or auto-loaded from .wrangler/proxy-uuid.txt)`);
       process.exit(0);
     }
   }
@@ -465,17 +823,29 @@ function fmt(ms) {
 function summarize(values) {
   const sorted = [...values].sort((a, b) => a - b);
   const avg = sorted.reduce((acc, v) => acc + v, 0) / sorted.length;
-  return { min: sorted[0], avg, max: sorted[sorted.length - 1] };
+  return { min: sorted[0], avg, max: sorted[sorted.length - 1], p95: percentile(sorted, 0.95) };
 }
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const safe = clampBenchSafetyOptions(opts);
   const [targetHost, rawTargetPort] = opts.target.split(":");
   const targetPort = Number(rawTargetPort || "80");
+  const [dlHost, rawDlPort] = opts.downloadTarget.split(":");
+  const dlPort = Number(rawDlPort || "443");
   const uuid = opts.traceOnly ? "" : (process.env.UUID?.trim() || loadUuidFromLocalFile());
   const targets = opts.ips.length ? opts.ips : [opts.host];
 
   console.log(`Worker: https://${opts.host}:${opts.port} | Runs: ${opts.runs} | Mode: ${uuid ? "Trace + VLESS (/ws vs 0-RTT)" : "Trace only (set UUID env for VLESS)"}`);
+  if (safe.clampedDownload) {
+    console.log(`[Free-plan safety] Clamped download size to ${safe.downloadKb} KB (single-stream) to stay well below Workers Free CPU/rate limits.`);
+  }
+  if (safe.clampedRuns) {
+    console.log(`[Free-plan safety] Clamped download runs to ${safe.downloadRuns}.`);
+  }
+  if (safe.clampedConcurrency) {
+    console.log(`[Free-plan safety] Clamped concurrency probe to ${safe.probeConcurrency}.`);
+  }
   console.log("");
 
   const traceRows = [];
@@ -545,6 +915,77 @@ async function main() {
         `WS101 avg ${fmt(wsSum.avg)} | VLESS->Target avg ${fmt(vlessSum.avg)} | ` +
         `Total min/avg/max ${fmt(totalSum.min)} / ${fmt(totalSum.avg)} / ${fmt(totalSum.max)}`,
       );
+    }
+
+    if (safe.probeConcurrency > 0) {
+      const settled = await Promise.allSettled(
+        Array.from({ length: safe.probeConcurrency }, () => benchVlessOnce({
+          host: opts.host,
+          connectIp: row.ip,
+          port: opts.port,
+          uuid,
+          targetHost,
+          targetPort,
+          targetPath: opts.targetPath,
+          earlyData: true,
+          timeoutMs: opts.timeoutMs,
+        })),
+      );
+      const ok = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
+      const errs = settled.filter((r) => r.status === "rejected").map((r) =>
+        r.reason instanceof Error ? r.reason.message : String(r.reason),
+      );
+      if (ok.length) {
+        const sum = summarize(ok.map((x) => x.totalMs));
+        const statuses = [...new Set(ok.map((x) => x.targetStatus))].join(",");
+        console.log(
+          `  Concurrent x${safe.probeConcurrency}     -> ok ${ok.length}/${safe.probeConcurrency} | HTTP ${statuses} | ` +
+          `Total avg ${fmt(sum.avg)} | p95 ${fmt(sum.p95)} | max ${fmt(sum.max)}` +
+          (errs.length ? ` | firstErr: ${errs[0]}` : ""),
+        );
+      } else {
+        console.log(`  Concurrent x${safe.probeConcurrency}     -> FAILED (${errs[0] || "unknown"})`);
+      }
+    }
+
+    if (safe.downloadKb > 0) {
+      const dlLabel = `Single-stream ${safe.downloadKb}KB (${opts.downloadTarget}${opts.downloadPath})`;
+      const results = [];
+      let lastDlErr = null;
+      for (let i = 0; i < safe.downloadRuns; i++) {
+        try {
+          results.push(await benchDownloadOnce({
+            host: opts.host,
+            connectIp: row.ip,
+            port: opts.port,
+            uuid,
+            targetHost: dlHost,
+            targetPort: dlPort,
+            targetPath: opts.downloadPath,
+            downloadKb: safe.downloadKb,
+            timeoutMs: opts.downloadTimeoutMs,
+          }));
+        } catch (err) {
+          lastDlErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+      if (!results.length) {
+        console.log(`  ${dlLabel} -> FAILED (${lastDlErr})`);
+      } else {
+        const avgSpeed = results.reduce((a, r) => a + r.mbPerSec, 0) / results.length;
+        const avgMbps = results.reduce((a, r) => a + r.mbps, 0) / results.length;
+        const avgTtfb = results.reduce((a, r) => a + r.ttfbMs, 0) / results.length;
+        const maxP95Gap = Math.max(...results.map((r) => r.p95GapMs));
+        const maxGap = Math.max(...results.map((r) => r.maxGapMs));
+        const avgFrames = results.reduce((a, r) => a + r.frameCount, 0) / results.length;
+        const avgFrameKb = results.reduce((a, r) => a + r.avgFrameKb, 0) / results.length;
+        console.log(
+          `  ${dlLabel} -> ok ${results.length}/${safe.downloadRuns} | ` +
+          `TTFB ${fmt(avgTtfb)} | Speed ${avgSpeed.toFixed(2)} MB/s (${avgMbps.toFixed(1)} Mbps) | ` +
+          `WS frames ${avgFrames.toFixed(0)} (avg ${avgFrameKb.toFixed(1)} KB) | ` +
+          `Gap p95/max ${fmt(maxP95Gap)} / ${fmt(maxGap)}`,
+        );
+      }
     }
   }
 }

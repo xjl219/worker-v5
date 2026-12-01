@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { buildV1Request, encodeWsClientFrame, parseWsServerFrames } from "../scripts/bench.mjs";
+import {
+  buildV1Request,
+  clampBenchSafetyOptions,
+  computeThroughputStats,
+  encodeWsClientFrame,
+  MAX_SAFE_DOWNLOAD_KB,
+  MAX_SAFE_DOWNLOAD_RUNS,
+  MAX_SAFE_PROBE_CONCURRENCY,
+  parseWsServerFrames,
+} from "../scripts/bench.mjs";
 import { decodeEarlyDataHeader, parseV1Request } from "../src/index";
 
 const UUID = "00000000-0000-4000-8000-000000000001";
@@ -33,5 +42,48 @@ describe("benchmark protocol helpers", () => {
     expect(rest.frames).toHaveLength(1);
     expect(rest.frames[0].payload.equals(medium)).toBe(true);
     expect(rest.remaining.length).toBe(0);
+  });
+
+  it("clamps download size, runs, and concurrency probes to Workers Free safe limits", () => {
+    expect(clampBenchSafetyOptions({
+      downloadKb: 10 * 1024,
+      downloadRuns: 10,
+      probeConcurrency: 20,
+    })).toEqual({
+      downloadKb: MAX_SAFE_DOWNLOAD_KB,
+      downloadRuns: MAX_SAFE_DOWNLOAD_RUNS,
+      probeConcurrency: MAX_SAFE_PROBE_CONCURRENCY,
+      clampedDownload: true,
+      clampedRuns: true,
+      clampedConcurrency: true,
+    });
+
+    expect(clampBenchSafetyOptions({
+      downloadKb: 2048,
+      downloadRuns: 1,
+      probeConcurrency: 4,
+    })).toEqual({
+      downloadKb: 2048,
+      downloadRuns: 1,
+      probeConcurrency: 4,
+      clampedDownload: false,
+      clampedRuns: false,
+      clampedConcurrency: false,
+    });
+  });
+
+  it("computes download throughput and P95/max inter-frame gap jitter accurately", () => {
+    const stats = computeThroughputStats({
+      bytes: 2 * 1024 * 1024,
+      ttfbMs: 200,
+      totalMs: 1200,
+      frameCount: 64,
+      chunkGapsMs: [2, 3, 4, 5, 6, 7, 8, 9, 10, 50],
+    });
+    expect(stats.transferMs).toBe(1000);
+    expect(stats.mbPerSec).toBeCloseTo(2, 5);
+    expect(stats.avgFrameKb).toBeCloseTo(32, 5);
+    expect(stats.p95GapMs).toBe(50);
+    expect(stats.maxGapMs).toBe(50);
   });
 });

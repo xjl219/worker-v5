@@ -31,6 +31,9 @@ VLESS client -> Cloudflare Worker -> selected outbound adapter
 | `P` | Variable | No | SOCKS5 port; defaults to 1080 |
 | `SU` | Secret | No | Set together with password |
 | `SP` | Secret | No | Set together with username |
+| `MAX_CONN` | Variable | No | Per-isolate concurrent WebSocket cap (`1`–`200`; defaults to `120`) |
+| `MAX_LIFE_MS` | Variable | No | Maximum connection lifetime in ms (`60000`–`14400000`; defaults to `1800000`, 30 min) |
+| `DOWN_GRAIN_KB` | Variable | No | Adaptive downlink coalescing target in KB (`0`–`64`; defaults to `32`, `0` disables) |
 
 ### Automatic UUID provisioning
 
@@ -149,7 +152,7 @@ Access adds a pre-Worker identity gate, but it is not a substitute for applicati
 
 - No owner-managed zone WAF custom rule that blocks every path except `/ws`.
 - No owner-managed zone rate-limiting rule scoped to `/ws`.
-- Per-isolate active connection cap (50), 2-minute idle timeout, and 10-minute maximum lifetime. These limits are isolate-local and do not provide a reliable global concurrent-connection or byte quota.
+- Per-isolate active connection cap (default 120, configurable via `MAX_CONN` up to 200), 2-minute idle timeout, and 30-minute default maximum lifetime (configurable via `MAX_LIFE_MS`). These limits are isolate-local and do not provide a reliable global concurrent-connection or byte quota.
 - No guarantee that BIC accepts every non-browser WebSocket client.
 
 The application still returns a generic 404 for root, unknown paths, non-GET requests, and non-WebSocket requests to `/ws`; `/health` remains disabled by default. This reduces the HTTP surface but does not stop a scanner from discovering the WebSocket endpoint. The VLESS UUID is the actual application credential.

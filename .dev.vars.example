@@ -5,6 +5,9 @@ OM=direct
 # AH is optional; leave unset or empty to disable hostname allowlist matching
 # AH=generativelanguage.googleapis.com,api.anthropic.com
 AP=80,443,8080,8443,2053,2083,2087,2096
+# MAX_CONN=120
+# MAX_LIFE_MS=1800000
+# DOWN_GRAIN_KB=32
 
 # Configure only the upstream used by OM:
 # RE=203.0.113.10:443,203.0.113.11:443

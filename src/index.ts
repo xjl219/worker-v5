@@ -331,21 +331,81 @@ interface Env {
   P?: string;
   SU?: string;
   SP?: string;
+  MAX_CONN?: string;
+  MAX_LIFE_MS?: string;
+  DOWN_GRAIN_KB?: string;
 }
 
 const DEFAULT_AP = [80, 443, 8080, 8443, 2053, 2083, 2087, 2096];
 const DEFAULT_AP_SET = new Set(DEFAULT_AP);
 const MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
-const WS_BACKPRESSURE_HIGH_WATER_BYTES = 1 * 1024 * 1024;
-const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
+const ISOLATE_WS_BUDGET_BYTES = 40 * 1024 * 1024;
+const WS_BACKPRESSURE_MIN_HIGH_WATER_BYTES = 512 * 1024;
+const WS_BACKPRESSURE_MAX_HIGH_WATER_BYTES = 4 * 1024 * 1024;
+const WS_BACKPRESSURE_MAX_HARD_BYTES = 8 * 1024 * 1024;
 const WS_BACKPRESSURE_MAX_WAIT_MS = 10_000;
 const MAX_UPSTREAM_QUEUED_BYTES = 8 * 1024 * 1024;
-const MAX_CONNECTIONS_PER_ISOLATE = 50;
-const MAX_CONNECTION_LIFETIME_MS = 10 * 60 * 1000;
+const DEFAULT_MAX_CONNECTIONS_PER_ISOLATE = 120;
+const MAX_CONFIGURABLE_CONNECTIONS = 200;
+const DEFAULT_MAX_CONNECTION_LIFETIME_MS = 30 * 60 * 1000;
+const MIN_CONFIGURABLE_LIFETIME_MS = 60 * 1000;
+const MAX_CONFIGURABLE_LIFETIME_MS = 4 * 60 * 60 * 1000;
 const IDLE_CONNECTION_TIMEOUT_MS = 2 * 60 * 1000;
+const IDLE_CHECK_INTERVAL_MS = IDLE_CONNECTION_TIMEOUT_MS / 2;
+const BYOB_READ_BYTES = 64 * 1024;
+const DEFAULT_DOWNLINK_GRAIN_KB = 32;
+const MAX_DOWNLINK_GRAIN_KB = 64;
+const DOWNLINK_ADAPTIVE_THRESHOLD_BYTES = 64 * 1024;
+const DOWNLINK_FLUSH_DELAY_MS = 1;
+const UPLINK_GRAIN_BYTES = 32 * 1024;
+const UPLINK_SCRATCH = new Uint8Array(UPLINK_GRAIN_BYTES);
 const MIN_V1_HEADER_BYTES = 22;
 const WS_OPEN_READY_STATE = 1;
 let activeConnections = 0;
+
+export function parseBoundedInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 0 || (min > 0 && parsed === 0)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+export type RuntimeSettings = {
+  maxConnections: number;
+  maxLifetimeMs: number;
+  downlinkGrainBytes: number;
+};
+
+export function resolveRuntimeSettings(
+  env: Pick<Env, "MAX_CONN" | "MAX_LIFE_MS" | "DOWN_GRAIN_KB">,
+): RuntimeSettings {
+  return {
+    maxConnections: parseBoundedInt(
+      env.MAX_CONN,
+      DEFAULT_MAX_CONNECTIONS_PER_ISOLATE,
+      1,
+      MAX_CONFIGURABLE_CONNECTIONS,
+    ),
+    maxLifetimeMs: parseBoundedInt(
+      env.MAX_LIFE_MS,
+      DEFAULT_MAX_CONNECTION_LIFETIME_MS,
+      MIN_CONFIGURABLE_LIFETIME_MS,
+      MAX_CONFIGURABLE_LIFETIME_MS,
+    ),
+    downlinkGrainBytes: parseBoundedInt(
+      env.DOWN_GRAIN_KB,
+      DEFAULT_DOWNLINK_GRAIN_KB,
+      0,
+      MAX_DOWNLINK_GRAIN_KB,
+    ) * 1024,
+  };
+}
 
 // Diagnostics are disabled in production. Never log raw frame prefixes: the
 // initial VLESS frame contains credential bytes.
@@ -467,21 +527,229 @@ export type PumpBackpressureOptions = {
   maxBufferedBytes?: number;
   maxWaitMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  grainBytes?: number;
+  adaptiveThresholdBytes?: number;
+  flushDelayMs?: number;
 };
 
-const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+export function computeBackpressureLimits(
+  activeConnCount: number,
+  options?: Pick<PumpBackpressureOptions, "highWaterBytes" | "maxBufferedBytes">,
+): { highWaterBytes: number; maxBufferedBytes: number } {
+  const dynamicHighWater = Math.min(
+    WS_BACKPRESSURE_MAX_HIGH_WATER_BYTES,
+    Math.max(
+      WS_BACKPRESSURE_MIN_HIGH_WATER_BYTES,
+      Math.floor(ISOLATE_WS_BUDGET_BYTES / Math.max(1, activeConnCount)),
+    ),
+  );
+  const highWaterBytes = options?.highWaterBytes ?? dynamicHighWater;
+  const maxBufferedBytes = options?.maxBufferedBytes ??
+    Math.min(WS_BACKPRESSURE_MAX_HARD_BYTES, Math.max(1024 * 1024, highWaterBytes * 2));
+  return { highWaterBytes, maxBufferedBytes };
+}
+
+const defaultSleep = (ms: number): Promise<void> => {
+  const maybeScheduler = (globalThis as { scheduler?: { wait?: (delay: number) => Promise<void> } }).scheduler;
+  if (typeof maybeScheduler?.wait === "function") {
+    return maybeScheduler.wait(ms);
+  }
+  return new Promise((resolve) => setTimeout(resolve, ms));
+};
+
+export class DownlinkGrainSender {
+  private buf: Uint8Array | null = null;
+  private offset = 0;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private pendingHeader: Uint8Array | undefined;
+  private totalBytes = 0;
+
+  constructor(
+    private readonly ws: Pick<WebSocket, "readyState" | "send">,
+    private readonly isClosed: () => boolean,
+    header?: Uint8Array,
+    private readonly grainBytes = DEFAULT_DOWNLINK_GRAIN_KB * 1024,
+    private readonly adaptiveThresholdBytes = DOWNLINK_ADAPTIVE_THRESHOLD_BYTES,
+    private readonly flushDelayMs = DOWNLINK_FLUSH_DELAY_MS,
+  ) {
+    this.pendingHeader = header;
+  }
+
+  private emitRaw(payload: Uint8Array): void {
+    if (this.isClosed() || this.ws.readyState !== WS_OPEN_READY_STATE || payload.byteLength === 0) return;
+    if (this.pendingHeader) {
+      const merged = new Uint8Array(this.pendingHeader.byteLength + payload.byteLength);
+      merged.set(this.pendingHeader, 0);
+      merged.set(payload, this.pendingHeader.byteLength);
+      this.pendingHeader = undefined;
+      this.ws.send(merged);
+      return;
+    }
+    this.ws.send(payload);
+  }
+
+  flush(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (this.offset === 0 || !this.buf) return;
+    const out = this.buf.slice(0, this.offset);
+    this.offset = 0;
+    this.emitRaw(out);
+  }
+
+  push(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0 || this.isClosed() || this.ws.readyState !== WS_OPEN_READY_STATE) return;
+    this.totalBytes += chunk.byteLength;
+
+    if (this.grainBytes <= 0 || this.totalBytes <= this.adaptiveThresholdBytes) {
+      this.flush();
+      this.emitRaw(chunk);
+      return;
+    }
+
+    if (chunk.byteLength >= this.grainBytes) {
+      this.flush();
+      this.emitRaw(chunk);
+      return;
+    }
+
+    if (!this.buf) {
+      this.buf = new Uint8Array(this.grainBytes);
+    }
+    if (this.offset + chunk.byteLength > this.grainBytes) {
+      this.flush();
+    }
+    this.buf.set(chunk, this.offset);
+    this.offset += chunk.byteLength;
+    const flushThreshold = this.grainBytes - Math.min(512, Math.floor(this.grainBytes / 8));
+    if (this.offset >= flushThreshold) {
+      this.flush();
+    } else if (!this.timer) {
+      this.timer = setTimeout(() => {
+        try {
+          this.flush();
+        } catch {
+          this.dispose();
+        }
+      }, this.flushDelayMs);
+    }
+  }
+
+  dispose(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.offset = 0;
+    this.buf = null;
+  }
+}
+
+export class UplinkCoalescingQueue {
+  private readonly chunks: Uint8Array[] = [];
+  private head = 0;
+  private pendingBytes = 0;
+  private draining = false;
+  private closed = false;
+
+  constructor(
+    private readonly maxQueuedBytes: number,
+    private readonly getWriter: () => WritableStreamDefaultWriter<Uint8Array> | undefined,
+    private readonly onError: (code: number, reason: string) => void,
+    private readonly grainBytes = UPLINK_GRAIN_BYTES,
+  ) {}
+
+  enqueue(chunk: Uint8Array): void {
+    if (this.closed || chunk.byteLength === 0) return;
+    this.pendingBytes += chunk.byteLength;
+    if (this.pendingBytes > this.maxQueuedBytes) {
+      this.clear();
+      this.onError(1013, "upstream cannot keep up");
+      return;
+    }
+    this.chunks.push(chunk);
+    if (!this.draining) void this.drain();
+  }
+
+  private async drain(): Promise<void> {
+    this.draining = true;
+    try {
+      while (!this.closed && this.head < this.chunks.length) {
+        const writer = this.getWriter();
+        if (!writer) break;
+
+        const first = this.chunks[this.head++]!;
+        let batch = first;
+        if (first.byteLength < this.grainBytes && this.head < this.chunks.length) {
+          const nextFirst = this.chunks[this.head]!;
+          if (first.byteLength + nextFirst.byteLength <= this.grainBytes) {
+            let offset = first.byteLength;
+            const scratch = this.grainBytes <= UPLINK_GRAIN_BYTES
+              ? UPLINK_SCRATCH
+              : new Uint8Array(this.grainBytes);
+            scratch.set(first, 0);
+            while (this.head < this.chunks.length) {
+              const next = this.chunks[this.head]!;
+              if (offset + next.byteLength > this.grainBytes) break;
+              scratch.set(next, offset);
+              offset += next.byteLength;
+              this.head += 1;
+            }
+            batch = scratch.slice(0, offset);
+          }
+        }
+
+        if (this.head >= this.chunks.length) {
+          this.chunks.length = 0;
+          this.head = 0;
+        } else if (this.head >= 64) {
+          this.chunks.splice(0, this.head);
+          this.head = 0;
+        }
+
+        await writer.write(batch);
+        this.pendingBytes = Math.max(0, this.pendingBytes - batch.byteLength);
+      }
+    } catch {
+      if (!this.closed) {
+        this.clear();
+        this.onError(1011, "upstream write failed");
+      }
+    } finally {
+      this.draining = false;
+    }
+  }
+
+  clear(): void {
+    this.closed = true;
+    this.chunks.length = 0;
+    this.head = 0;
+    this.pendingBytes = 0;
+  }
+}
 
 export class SocketReader {
   private buffer: Uint8Array = new Uint8Array(0);
-  private readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+  private readonly readable: ReadableStream<Uint8Array>;
+  private defaultReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 
   constructor(readable: ReadableStream<Uint8Array>) {
-    this.reader = readable.getReader();
+    this.readable = readable;
+  }
+
+  private acquireDefaultReader(): ReadableStreamDefaultReader<Uint8Array> {
+    if (!this.defaultReader) {
+      this.defaultReader = this.readable.getReader();
+    }
+    return this.defaultReader;
   }
 
   async readExactly(length: number): Promise<Uint8Array> {
+    const reader = this.acquireDefaultReader();
     if (this.buffer.length === 0) {
-      const { value, done } = await this.reader.read();
+      const { value, done } = await reader.read();
       if (done || !value) throw new Error("SOCKS5 upstream closed during handshake");
       if (value.length === length) return value;
       if (value.length > length) {
@@ -491,7 +759,7 @@ export class SocketReader {
       this.buffer = value;
     }
     while (this.buffer.length < length) {
-      const { value, done } = await this.reader.read();
+      const { value, done } = await reader.read();
       if (done || !value) throw new Error("SOCKS5 upstream closed during handshake");
       const merged = new Uint8Array(this.buffer.length + value.length);
       merged.set(this.buffer);
@@ -510,16 +778,36 @@ export class SocketReader {
     responseHeader?: Uint8Array,
     options?: PumpBackpressureOptions,
   ): Promise<void> {
-    const highWaterBytes = options?.highWaterBytes ?? WS_BACKPRESSURE_HIGH_WATER_BYTES;
-    const maxBufferedBytes = options?.maxBufferedBytes ?? MAX_WS_BUFFERED_BYTES;
+    const { highWaterBytes, maxBufferedBytes } = computeBackpressureLimits(activeConnections, options);
     const maxWaitMs = options?.maxWaitMs ?? WS_BACKPRESSURE_MAX_WAIT_MS;
     const sleep = options?.sleep ?? defaultSleep;
-    let pendingHeader = responseHeader;
+    const sender = new DownlinkGrainSender(
+      websocket,
+      isClosed,
+      responseHeader,
+      options?.grainBytes,
+      options?.adaptiveThresholdBytes,
+      options?.flushDelayMs,
+    );
+
+    if (this.defaultReader) {
+      try { this.defaultReader.releaseLock(); } catch { /* already released */ }
+      this.defaultReader = null;
+    }
+
+    let byobReader: ReadableStreamBYOBReader | null = null;
+    let fallbackReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    try {
+      byobReader = this.readable.getReader({ mode: "byob" });
+    } catch {
+      fallbackReader = this.readable.getReader();
+    }
+    let byobBuffer: ArrayBuffer | null = byobReader ? new ArrayBuffer(BYOB_READ_BYTES) : null;
 
     const waitForBackpressure = async (): Promise<boolean> => {
       if (websocket.bufferedAmount < highWaterBytes) return true;
       let waitedMs = 0;
-      let delayMs = 10;
+      let delayMs = 1;
       while (!isClosed() && websocket.readyState === WS_OPEN_READY_STATE && websocket.bufferedAmount >= highWaterBytes) {
         if (waitedMs >= maxWaitMs) {
           if (websocket.bufferedAmount > maxBufferedBytes) {
@@ -531,7 +819,7 @@ export class SocketReader {
         const step = Math.min(delayMs, maxWaitMs - waitedMs);
         await sleep(step);
         waitedMs += step;
-        delayMs = Math.min(delayMs * 2, 50);
+        delayMs = Math.min(delayMs * 2, 8);
       }
       return !isClosed() && websocket.readyState === WS_OPEN_READY_STATE;
     };
@@ -547,30 +835,43 @@ export class SocketReader {
         if (this.buffer.length) {
           chunk = this.buffer;
           this.buffer = new Uint8Array(0);
-        } else {
-          const { value, done } = await this.reader.read();
+        } else if (byobReader && byobBuffer) {
+          const view = new Uint8Array(byobBuffer);
+          const { value, done } = await byobReader.read(view);
+          if (done) break;
+          if (value) {
+            chunk = value;
+            byobBuffer = value.buffer.byteLength >= BYOB_READ_BYTES
+              ? value.buffer
+              : new ArrayBuffer(BYOB_READ_BYTES);
+          } else {
+            byobBuffer = new ArrayBuffer(BYOB_READ_BYTES);
+          }
+        } else if (fallbackReader) {
+          const { value, done } = await fallbackReader.read();
           if (done) break;
           chunk = value;
+        } else {
+          break;
         }
+
         if (chunk?.length) {
           onActivity();
           if (websocket.readyState !== WS_OPEN_READY_STATE) break;
           if (websocket.bufferedAmount > maxBufferedBytes) {
             if (!(await waitForBackpressure())) break;
           }
-          if (pendingHeader) {
-            const combined = new Uint8Array(pendingHeader.length + chunk.length);
-            combined.set(pendingHeader, 0);
-            combined.set(chunk, pendingHeader.length);
-            pendingHeader = undefined;
-            websocket.send(combined);
-          } else {
-            websocket.send(chunk);
-          }
+          sender.push(chunk);
         }
       }
+      if (!isClosed() && websocket.readyState === WS_OPEN_READY_STATE) {
+        sender.flush();
+      }
     } finally {
-      try { this.reader.releaseLock(); } catch { /* already released */ }
+      sender.dispose();
+      byobBuffer = null;
+      try { byobReader?.releaseLock(); } catch { /* already released */ }
+      try { fallbackReader?.releaseLock(); } catch { /* already released */ }
     }
   }
 }
@@ -732,8 +1033,9 @@ async function connectViaRelay(env: Env, destinationHost: string, destinationPor
 
 async function handleWebSocket(request: Request, env: Env): Promise<Response> {
   const requestId = DEBUG_LOG ? crypto.randomUUID() : "";
-  const startedAt = Date.now();
+  const startedAt = DEBUG_LOG ? Date.now() : 0;
   const outboundMode = (env.OM || "direct").trim().toLowerCase();
+  const runtimeSettings = resolveRuntimeSettings(env);
   if (DEBUG_LOG) {
     debugLog("WS_REQUEST", {
       requestId,
@@ -767,7 +1069,7 @@ async function handleWebSocket(request: Request, env: Env): Promise<Response> {
     if (DEBUG_LOG) debugLog("WS_REJECT", { requestId, stage: "CONFIGURATION", uuidConfigured: Boolean(env.UUID), outboundConfigured: isOutboundConfigured(env) });
     return response("Not found", 404);
   }
-  if (activeConnections >= MAX_CONNECTIONS_PER_ISOLATE) {
+  if (activeConnections >= runtimeSettings.maxConnections) {
     if (DEBUG_LOG) debugLog("WS_REJECT", { requestId, stage: "CONNECTION_LIMIT" });
     return response("Service unavailable", 503, { "retry-after": "30" });
   }
@@ -789,32 +1091,40 @@ async function handleWebSocket(request: Request, env: Env): Promise<Response> {
   let messageIndex = 0;
   let pendingDecodes = 0;
   let decodeChain = Promise.resolve();
-  let inFlightWriteBytes = 0;
   const pendingUpstream: Uint8Array[] = [];
   let pendingUpstreamBytes = 0;
-  let lastActivityAt = startedAt;
+  let hadActivity = false;
+  let idleTicks = 0;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let lifetimeTimer: ReturnType<typeof setTimeout> | undefined;
 
   const markActivity = () => {
-    lastActivityAt = Date.now();
+    hadActivity = true;
   };
 
-  const scheduleIdleCheck = (delayMs: number) => {
+  const scheduleIdleCheck = () => {
     idleTimer = setTimeout(() => {
       if (closed) return;
-      const remaining = IDLE_CONNECTION_TIMEOUT_MS - (Date.now() - lastActivityAt);
-      if (remaining > 0) {
-        scheduleIdleCheck(remaining);
-        return;
+      if (hadActivity) {
+        hadActivity = false;
+        idleTicks = 0;
+      } else {
+        idleTicks += 1;
+        if (idleTicks >= 2) {
+          void closeBoth(1001, "idle timeout");
+          return;
+        }
       }
-      void closeBoth(1001, "idle timeout");
-    }, delayMs);
+      scheduleIdleCheck();
+    }, IDLE_CHECK_INTERVAL_MS);
   };
+
+  let uplinkQueue: UplinkCoalescingQueue;
 
   const closeBoth = async (code = 1000, reason = "connection closed") => {
     if (closed) return;
     closed = true;
+    uplinkQueue.clear();
     pendingUpstream.length = 0;
     pendingUpstreamBytes = 0;
     if (idleTimer) clearTimeout(idleTimer);
@@ -842,26 +1152,14 @@ async function handleWebSocket(request: Request, env: Env): Promise<Response> {
     }
   };
 
-  const writeToUpstream = (chunk: Uint8Array) => {
-    if (closed || !upstreamWriter) return;
-    const len = chunk.byteLength;
-    if (len === 0) return;
-    inFlightWriteBytes += len;
-    if (inFlightWriteBytes > MAX_UPSTREAM_QUEUED_BYTES) {
-      void closeBoth(1013, "upstream cannot keep up");
-      return;
-    }
-    void upstreamWriter.write(chunk).then(
-      () => {
-        inFlightWriteBytes = Math.max(0, inFlightWriteBytes - len);
-      },
-      (error: unknown) => {
-        inFlightWriteBytes = Math.max(0, inFlightWriteBytes - len);
-        if (DEBUG_LOG) debugLog("UPSTREAM_WRITE_FAILED", { requestId, ...debugError(error) });
-        void closeBoth(1011, "upstream write failed");
-      },
-    );
-  };
+  uplinkQueue = new UplinkCoalescingQueue(
+    MAX_UPSTREAM_QUEUED_BYTES,
+    () => upstreamWriter,
+    (code, reason) => {
+      if (DEBUG_LOG) debugLog("UPSTREAM_WRITE_FAILED", { requestId, code, reason });
+      void closeBoth(code, reason);
+    },
+  );
 
   const attachUpstream = (connection: UpstreamConnection, version: number, initialPayload: Uint8Array) => {
     if (closed) {
@@ -880,17 +1178,19 @@ async function handleWebSocket(request: Request, env: Env): Promise<Response> {
     server.send(new Uint8Array([version, 0]));
 
     if (initialPayload.byteLength) {
-      writeToUpstream(initialPayload);
+      uplinkQueue.enqueue(initialPayload);
     }
     if (pendingUpstream.length) {
       for (const queued of pendingUpstream) {
-        writeToUpstream(queued);
+        uplinkQueue.enqueue(queued);
       }
       pendingUpstream.length = 0;
       pendingUpstreamBytes = 0;
     }
 
-    void connection.reader.pumpTo(server, () => closed, markActivity)
+    void connection.reader.pumpTo(server, () => closed, markActivity, undefined, {
+      grainBytes: runtimeSettings.downlinkGrainBytes,
+    })
       .then(
         () => {
           if (DEBUG_LOG) debugLog("UPSTREAM_READ_PUMP_ENDED", { requestId });
@@ -914,7 +1214,7 @@ async function handleWebSocket(request: Request, env: Env): Promise<Response> {
     }
 
     if (initialized) {
-      writeToUpstream(bytes);
+      uplinkQueue.enqueue(bytes);
       return;
     }
 
@@ -1011,8 +1311,8 @@ async function handleWebSocket(request: Request, env: Env): Promise<Response> {
     }
   };
 
-  scheduleIdleCheck(IDLE_CONNECTION_TIMEOUT_MS);
-  lifetimeTimer = setTimeout(() => { void closeBoth(1001, "maximum lifetime reached"); }, MAX_CONNECTION_LIFETIME_MS);
+  scheduleIdleCheck();
+  lifetimeTimer = setTimeout(() => { void closeBoth(1001, "maximum lifetime reached"); }, runtimeSettings.maxLifetimeMs);
 
   if (DEBUG_LOG) debugLog("WS_ACCEPTED", { requestId, readyState: server.readyState });
 

@@ -1,6 +1,7 @@
 name = "worker-v5"
 main = "src/index.ts"
 compatibility_date = "2026-11-23"
+compatibility_flags = ["no_web_socket_compression", "no_nodejs_compat", "no_nodejs_compat_v2"]
 
 # Pin Worker placement to US West (Oregon) so egress prefers US while allowing
 # low-latency Asia-Pacific edge ingress (e.g. HKG) over Cloudflare's backbone.
@@ -8,7 +9,7 @@ compatibility_date = "2026-11-23"
 region = "aws:us-west-2"
 
 [observability]
-enabled = true
+enabled = false
 
 # Non-secret runtime configuration.
 # PE is intentionally managed in the Cloudflare dashboard.
@@ -19,6 +20,9 @@ AP = "80,443,8080,8443,2053,2083,2087,2096"
 RE = ""
 H = ""
 P = "1080"
+MAX_CONN = "120"
+MAX_LIFE_MS = "1800000"
+DOWN_GRAIN_KB = "32"
 
 # Secrets must be configured separately; never commit credentials here:
 #   npx wrangler secret put UUID
