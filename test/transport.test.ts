@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  clearIPv4DnsCache,
   computeBackpressureLimits,
   decodeEarlyDataHeader,
   DownlinkGrainSender,
+  getCachedIPv4,
+  isIPv4Literal,
+  isIPv4OnlyEnabled,
+  isIPv6Literal,
   parseV1Request,
+  resolveIPv4ViaDoH,
   resolveRuntimeSettings,
   SocketReader,
   toBytesSync,
@@ -369,6 +375,65 @@ describe("dynamic backpressure limits and runtime settings", () => {
       maxLifetimeMs: 1_800_000,
       downlinkGrainBytes: 64 * 1024,
     });
+  });
+
+  it("parses IPV4_ONLY flag and detects IPv4/IPv6 literals", () => {
+    expect(isIPv4OnlyEnabled({})).toBe(false);
+    expect(isIPv4OnlyEnabled({ IPV4_ONLY: "false" })).toBe(false);
+    expect(isIPv4OnlyEnabled({ IPV4_ONLY: " true " })).toBe(true);
+    expect(isIPv4Literal("142.250.189.14")).toBe(true);
+    expect(isIPv4Literal("999.1.1.1")).toBe(false);
+    expect(isIPv4Literal("youtube.com")).toBe(false);
+    expect(isIPv6Literal("2001:db8::1")).toBe(true);
+    expect(isIPv6Literal("youtube.com")).toBe(false);
+  });
+
+  it("resolves public IPv4 A records via DoH, caches them, and rejects private/AAAA-only answers", async () => {
+    clearIPv4DnsCache();
+    let calls = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      calls += 1;
+      const url = String(input);
+      if (url.includes("1.1.1.1") && url.includes("cached.example")) {
+        return new Response(JSON.stringify({
+          Answer: [
+            { type: 5, data: "alias.example.", TTL: 120 },
+            { type: 1, data: "93.184.216.34", TTL: 120 },
+          ],
+        }), { status: 200 });
+      }
+      if (url.includes("1.1.1.1") && url.includes("fallback.example")) {
+        return new Response("upstream error", { status: 503 });
+      }
+      if (url.includes("dns.google") && url.includes("fallback.example")) {
+        return new Response(JSON.stringify({
+          Answer: [{ type: 1, data: "1.2.3.4", TTL: 60 }],
+        }), { status: 200 });
+      }
+      if (url.includes("private.example")) {
+        return new Response(JSON.stringify({
+          Answer: [{ type: 1, data: "127.0.0.1", TTL: 60 }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        Answer: [{ type: 28, data: "2001:db8::1", TTL: 60 }],
+      }), { status: 200 });
+    };
+
+    const now = 1_000_000;
+    expect(await resolveIPv4ViaDoH("cached.example", mockFetch, now)).toBe("93.184.216.34");
+    expect(getCachedIPv4("cached.example", now + 10_000)).toBe("93.184.216.34");
+    expect(await resolveIPv4ViaDoH("cached.example", mockFetch, now + 10_000)).toBe("93.184.216.34");
+    expect(calls).toBe(1);
+
+    expect(await resolveIPv4ViaDoH("fallback.example", mockFetch, now)).toBe("1.2.3.4");
+    await expect(resolveIPv4ViaDoH("private.example", mockFetch, now)).rejects.toThrow(
+      "Resolved private IPv4 destination is not allowed",
+    );
+    await expect(resolveIPv4ViaDoH("ipv6only.example", mockFetch, now)).rejects.toThrow(
+      "No public IPv4 address resolved for destination",
+    );
+    clearIPv4DnsCache();
   });
 });
 

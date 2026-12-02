@@ -23,6 +23,7 @@ P = "1080"
 MAX_CONN = "120"
 MAX_LIFE_MS = "1800000"
 DOWN_GRAIN_KB = "32"
+IPV4_ONLY = "true"
 
 # Secrets must be configured separately; never commit credentials here:
 #   npx wrangler secret put UUID

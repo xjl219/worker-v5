@@ -334,6 +334,7 @@ interface Env {
   MAX_CONN?: string;
   MAX_LIFE_MS?: string;
   DOWN_GRAIN_KB?: string;
+  IPV4_ONLY?: string;
 }
 
 const DEFAULT_AP = [80, 443, 8080, 8443, 2053, 2083, 2087, 2096];
@@ -405,6 +406,104 @@ export function resolveRuntimeSettings(
       MAX_DOWNLINK_GRAIN_KB,
     ) * 1024,
   };
+}
+
+const DNS_CACHE_MAX_ENTRIES = 512;
+const DNS_CACHE_MIN_TTL_MS = 30_000;
+const DNS_CACHE_MAX_TTL_MS = 300_000;
+const DOH_TIMEOUT_MS = 3_000;
+const ipv4DnsCache = new Map<string, { ip: string; expiresAt: number }>();
+
+export function isIPv4OnlyEnabled(env: Pick<Env, "IPV4_ONLY">): boolean {
+  return env.IPV4_ONLY?.trim().toLowerCase() === "true";
+}
+
+export function isIPv4Literal(host: string): boolean {
+  const match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return false;
+  return match.slice(1).every((part) => Number(part) <= 255);
+}
+
+export function isIPv6Literal(host: string): boolean {
+  return host.includes(":");
+}
+
+export function clearIPv4DnsCache(): void {
+  ipv4DnsCache.clear();
+}
+
+export function getCachedIPv4(hostname: string, now = Date.now()): string | null {
+  const key = hostname.toLowerCase();
+  const entry = ipv4DnsCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= now) {
+    ipv4DnsCache.delete(key);
+    return null;
+  }
+  return entry.ip;
+}
+
+type DoHAnswer = { type?: unknown; data?: unknown; TTL?: unknown };
+type DoHJsonResponse = { Status?: unknown; Answer?: unknown };
+
+async function queryDoHA(
+  endpoint: string,
+  hostname: string,
+  fetchImpl: typeof fetch,
+): Promise<{ ip: string; ttlMs: number } | null> {
+  const response = await fetchImpl(`${endpoint}?name=${encodeURIComponent(hostname)}&type=A`, {
+    headers: { accept: "application/dns-json" },
+    signal: AbortSignal.timeout(DOH_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`DoH HTTP ${response.status}`);
+  const body = await response.json() as DoHJsonResponse;
+  if (!Array.isArray(body.Answer)) return null;
+  for (const item of body.Answer as DoHAnswer[]) {
+    if (item?.type !== 1 || typeof item.data !== "string") continue;
+    const candidate = item.data.trim();
+    if (!isIPv4Literal(candidate)) continue;
+    if (isPrivateIPv4(candidate)) {
+      throw new Error("Resolved private IPv4 destination is not allowed");
+    }
+    const rawTtlSec = typeof item.TTL === "number" && Number.isFinite(item.TTL) ? item.TTL : 60;
+    const ttlMs = Math.min(DNS_CACHE_MAX_TTL_MS, Math.max(DNS_CACHE_MIN_TTL_MS, rawTtlSec * 1000));
+    return { ip: candidate, ttlMs };
+  }
+  return null;
+}
+
+export async function resolveIPv4ViaDoH(
+  hostname: string,
+  fetchImpl: typeof fetch = fetch,
+  now = Date.now(),
+): Promise<string> {
+  const key = hostname.toLowerCase();
+  const cached = getCachedIPv4(key, now);
+  if (cached) return cached;
+
+  const endpoints = [
+    "https://1.1.1.1/dns-query",
+    "https://dns.google/resolve",
+  ];
+  let lastError: unknown;
+  for (const endpoint of endpoints) {
+    try {
+      const result = await queryDoHA(endpoint, key, fetchImpl);
+      if (!result) {
+        lastError = new Error("No public IPv4 address resolved for destination");
+        continue;
+      }
+      if (ipv4DnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
+        const oldestKey = ipv4DnsCache.keys().next().value;
+        if (oldestKey !== undefined) ipv4DnsCache.delete(oldestKey);
+      }
+      ipv4DnsCache.set(key, { ip: result.ip, expiresAt: now + result.ttlMs });
+      return result.ip;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Failed to resolve IPv4 address");
 }
 
 // Diagnostics are disabled in production. Never log raw frame prefixes: the
@@ -895,7 +994,13 @@ async function connectViaSocks5(
   const passwordBytes = UTF8_ENCODER.encode(password);
   if (usernameBytes.length > 255 || passwordBytes.length > 255) throw new Error("SOCKS5 credentials exceed protocol limits");
 
-  const socket = connect({ hostname: env.H.trim(), port: proxyPort }, { allowHalfOpen: true });
+  let proxyHost = env.H.trim();
+  if (isIPv4OnlyEnabled(env)) {
+    if (isIPv6Literal(proxyHost)) throw new Error("IPv6 SOCKS5 upstream is disabled");
+    if (!isIPv4Literal(proxyHost)) proxyHost = await resolveIPv4ViaDoH(proxyHost);
+  }
+
+  const socket = connect({ hostname: proxyHost, port: proxyPort }, { allowHalfOpen: true });
   void socket.opened.catch(() => { /* connection failure surfaces via reader/writer */ });
   const writer = socket.writable.getWriter();
   const reader = new SocketReader(socket.readable);
@@ -1007,6 +1112,7 @@ async function connectViaRelay(env: Env, destinationHost: string, destinationPor
   const start = stableIndex(destinationHost, candidates.length);
   let lastError: unknown;
   let attempted = 0;
+  const ipv4Only = isIPv4OnlyEnabled(env);
   for (let offset = 0; offset < candidates.length; offset++) {
     const endpoint = candidates[(start + offset) % candidates.length];
     const key = endpoint.hostname.toLowerCase() + ":" + endpoint.port;
@@ -1015,7 +1121,12 @@ async function connectViaRelay(env: Env, destinationHost: string, destinationPor
 
     let socket: ReturnType<typeof connect> | undefined;
     try {
-      socket = connect(endpoint, { allowHalfOpen: true });
+      let relayHost = endpoint.hostname;
+      if (ipv4Only) {
+        if (isIPv6Literal(relayHost)) throw new Error("IPv6 relay endpoint is disabled");
+        if (!isIPv4Literal(relayHost)) relayHost = await resolveIPv4ViaDoH(relayHost);
+      }
+      socket = connect({ hostname: relayHost, port: endpoint.port }, { allowHalfOpen: true });
       await socket.opened;
       relayCircuitBreakers.recordSuccess(key);
       return { socket, writer: socket.writable.getWriter(), reader: new SocketReader(socket.readable) };
@@ -1248,6 +1359,8 @@ async function handleWebSocket(request: Request, env: Env): Promise<Response> {
 
       stage = "HOST_CHECK";
       const destinationHost = normalizeParsedDestination(parsed.hostname);
+      const ipv4Only = isIPv4OnlyEnabled(env);
+      if (ipv4Only && isIPv6Literal(destinationHost)) throw new Error("IPv6 destinations are disabled");
       if (!isDestinationHostAllowed(destinationHost, env.AH)) throw new Error("Destination host is not allowed");
 
       stage = "TCP_CONNECT";
@@ -1257,22 +1370,30 @@ async function handleWebSocket(request: Request, env: Env): Promise<Response> {
       }
 
       if (outboundMode === "direct") {
-        const connection = connectDirect(destinationHost, parsed.port);
-        attachUpstream(connection, parsed.version, parsed.payload);
-        if (DEBUG_LOG) {
-          debugLog("INITIALIZATION_SUCCESS", { requestId, durationMs: Date.now() - messageStartedAt });
+        let directHost: string | null = destinationHost;
+        if (ipv4Only && !isIPv4Literal(destinationHost)) {
+          directHost = getCachedIPv4(destinationHost);
         }
-        return;
+        if (directHost !== null) {
+          const connection = connectDirect(directHost, parsed.port);
+          attachUpstream(connection, parsed.version, parsed.payload);
+          if (DEBUG_LOG) {
+            debugLog("INITIALIZATION_SUCCESS", { requestId, durationMs: Date.now() - messageStartedAt });
+          }
+          return;
+        }
       }
 
-      if (outboundMode !== "socks5" && outboundMode !== "relay") {
+      if (outboundMode !== "direct" && outboundMode !== "socks5" && outboundMode !== "relay") {
         throw new Error("OM must be direct, relay, or socks5");
       }
 
       connecting = true;
-      const connectPromise = outboundMode === "socks5"
-        ? connectViaSocks5(env, destinationHost, parsed.port)
-        : connectViaRelay(env, destinationHost, parsed.port);
+      const connectPromise = outboundMode === "direct"
+        ? resolveIPv4ViaDoH(destinationHost).then((ip) => connectDirect(ip, parsed.port))
+        : outboundMode === "socks5"
+          ? connectViaSocks5(env, destinationHost, parsed.port)
+          : connectViaRelay(env, destinationHost, parsed.port);
 
       void connectPromise.then(
         (connection) => {
